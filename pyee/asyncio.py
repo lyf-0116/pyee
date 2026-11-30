@@ -1,10 +1,21 @@
-from asyncio import AbstractEventLoop, Future, ensure_future, iscoroutine, wait
+import logging
+from asyncio import (
+    AbstractEventLoop,
+    Future,
+    ensure_future,
+    get_event_loop,
+    iscoroutine,
+    wait,
+)
 from collections.abc import Callable
 from typing import Any, Self, cast
 
-from pyee.base import EventEmitter
+from pyee.base import EventEmitter, PyeeError
 
 __all__ = ["AsyncIOEventEmitter"]
+
+
+logger = logging.getLogger(__name__)
 
 
 class AsyncIOEventEmitter(EventEmitter):
@@ -43,6 +54,34 @@ class AsyncIOEventEmitter(EventEmitter):
         super().__init__()
         self._loop: AbstractEventLoop | None = loop
         self._waiting: set[Future] = set()
+
+    def _handle_failure(self: Self, exc: Exception) -> None:
+        """Synchronous handler failures are forwarded to `error`.
+
+        This keeps a raising handler from interrupting the remaining handlers
+        in an emission, matching how coroutine failures are handled.
+        """
+        self.emit("error", exc)
+
+    def _emit_handle_potential_error(self: Self, event: str, error: Any) -> None:
+        if event == "error":
+            if not isinstance(error, Exception):
+                error = PyeeError(f"Uncaught, unspecified 'error' event: {error}")
+            loop = self._loop
+            if loop is None:
+                try:
+                    loop = get_event_loop()
+                except RuntimeError:
+                    logger.error("Unhandled error event", exc_info=error)
+                    return
+            loop.call_exception_handler(
+                {
+                    "message": "Unhandled error event",
+                    "exception": error,
+                }
+            )
+        else:
+            super()._emit_handle_potential_error(event, error)
 
     def emit(
         self: Self,
@@ -93,37 +132,33 @@ class AsyncIOEventEmitter(EventEmitter):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> None:
-        try:
-            coro: Any = f(*args, **kwargs)
-        except Exception as exc:  # noqa
-            self.emit("error", exc)
-        else:
-            if iscoroutine(coro):
-                if self._loop:
-                    # ensure_future is *extremely* cranky about the types here,
-                    # but this is relatively well-tested and I think the types
-                    # are more strict than they should be
-                    fut: Any = ensure_future(cast(Any, coro), loop=self._loop)
-                else:
-                    fut = ensure_future(cast(Any, coro))
-
-            elif isinstance(coro, Future):
-                fut = cast(Any, coro)
+        coro: Any = f(*args, **kwargs)
+        if iscoroutine(coro):
+            if self._loop:
+                # ensure_future is *extremely* cranky about the types here,
+                # but this is relatively well-tested and I think the types
+                # are more strict than they should be
+                fut: Any = ensure_future(cast(Any, coro), loop=self._loop)
             else:
+                fut = ensure_future(cast(Any, coro))
+
+        elif isinstance(coro, Future):
+            fut = cast(Any, coro)
+        else:
+            return
+
+        def callback(f: Future) -> None:
+            self._waiting.discard(f)
+
+            if f.cancelled():
                 return
 
-            def callback(f: Future) -> None:
-                self._waiting.discard(f)
+            exc: BaseException | None = f.exception()
+            if exc is not None:
+                self.emit("error", exc)
 
-                if f.cancelled():
-                    return
-
-                exc: BaseException | None = f.exception()
-                if exc is not None:
-                    self.emit("error", exc)
-
-            fut.add_done_callback(callback)
-            self._waiting.add(fut)
+        fut.add_done_callback(callback)
+        self._waiting.add(fut)
 
     async def wait_for_complete(self: Self) -> None:
         """Waits for all pending tasks to complete. For example:

@@ -1,5 +1,7 @@
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import Enum
 from threading import Lock
 from typing import (
     Any,
@@ -14,6 +16,67 @@ class PyeeException(Exception):
 
 class PyeeError(PyeeException):
     """An error internal to pyee."""
+
+
+class HandlerState(Enum):
+    """The lifecycle state of a registered handler."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+
+
+class Handler:
+    """Wraps a user callback together with its lifecycle state.
+
+    A handler starts `PENDING`. When an emission claims it, it becomes
+    `RUNNING`, and once the call settles it becomes `DONE`. State
+    transitions only happen while the emitter lock is held, so claiming a
+    handler is atomic across threads: of two concurrent emissions, exactly
+    one wins the claim. `once` handlers additionally remove themselves once
+    settled, after the wrapped function has actually run.
+    """
+
+    def __init__(
+        self: Self,
+        f: Callable,
+        once: bool = False,
+        state: HandlerState = HandlerState.PENDING,
+    ) -> None:
+        self.f: Callable = f
+        self.once: bool = once
+        self.state: HandlerState = state
+
+    def claim(self: Self) -> bool:
+        """Atomically move a `PENDING` handler into `RUNNING`.
+
+        Returns `True` when the caller won the claim and must run the
+        handler, otherwise `False`.
+        """
+        if self.state is HandlerState.PENDING:
+            self.state = HandlerState.RUNNING
+            return True
+        return False
+
+    def complete(self: Self) -> None:
+        """Mark the handler settled after its callback has run."""
+        self.state = HandlerState.DONE
+
+
+@dataclass
+class EmitResult:
+    """Outcome of settling one emission.
+
+    Truthy when the event had at least one subscriber, matching the
+    historical boolean return of `emit`. The two flags separate "nobody was
+    listening" from "listeners existed but some never finished".
+    """
+
+    subscribed: bool = False
+    completed: bool = True
+
+    def __bool__(self: Self) -> bool:
+        return self.subscribed
 
 
 class EventEmitter:
@@ -48,7 +111,7 @@ class EventEmitter:
     def __init__(self: Self) -> None:
         self._events: dict[
             str,
-            OrderedDict[Callable, Callable],
+            OrderedDict[Callable, Handler],
         ] = {}
         self._lock: Lock = Lock()
 
@@ -164,18 +227,20 @@ class EventEmitter:
         self._add_event_handler(event, f, f)
         return f
 
-    def _add_event_handler(self: Self, event: str, k: Callable, v: Callable):
+    def _add_event_handler(
+        self: Self,
+        event: str,
+        k: Callable,
+        v: Callable,
+        once: bool = False,
+    ) -> None:
         # Fire 'new_listener' *before* adding the new listener!
         self.emit("new_listener", event, k)
 
-        # Add the necessary function
-        # Note that k and v are the same for `on` handlers, but
-        # different for `once` handlers, where v is a wrapped version
-        # of k which removes itself before calling k
         with self._lock:
             if event not in self._events:
                 self._events[event] = OrderedDict()
-            self._events[event][k] = v
+            self._events[event][k] = Handler(v, once=once)
 
     def _emit_run(
         self: Self,
@@ -200,21 +265,54 @@ class EventEmitter:
             else:
                 raise PyeeError(f"Uncaught, unspecified 'error' event: {error}")
 
+    def _handle_failure(self: Self, exc: Exception) -> None:
+        """Deal with a handler that raised while an event was being settled.
+
+        The base emitter preserves Node.js behavior and re-raises; emitters
+        that manage their own execution (asyncio, executor) override this to
+        route the failure onto the `error` event instead.
+        """
+        raise exc
+
     def _call_handlers(
         self: Self,
         event: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> bool:
-        handled = False
-
+    ) -> EmitResult:
+        result = EmitResult()
         with self._lock:
-            funcs = list(self._events.get(event, OrderedDict()).values())
-        for f in funcs:
-            self._emit_run(f, args, kwargs)
-            handled = True
+            handlers = list(self._events.get(event, OrderedDict()).values())
 
-        return handled
+        result.subscribed = bool(handlers)
+
+        failure: Exception | None = None
+        for handler in handlers:
+            if handler.once:
+                with self._lock:
+                    claimed = handler.claim()
+                if not claimed:
+                    # Another emission already owns this `once` handler, so
+                    # it is never settled by this emission.
+                    result.completed = False
+                    continue
+
+            try:
+                self._emit_run(handler.f, args, kwargs)
+            except Exception as exc:  # noqa: BLE001
+                result.completed = False
+                if failure is None:
+                    failure = exc
+            finally:
+                with self._lock:
+                    if handler.once:
+                        handler.complete()
+                        self._remove_listener(event, handler.f)
+
+        if failure is not None:
+            self._handle_failure(failure)
+
+        return result
 
     def emit(
         self: Self,
@@ -252,12 +350,12 @@ class EventEmitter:
                 and the first positional argument is missing or is not an
                 `Exception`.
         """
-        handled = self._call_handlers(event, args, kwargs)
+        result = self._call_handlers(event, args, kwargs)
 
-        if not handled:
+        if not result.subscribed:
             self._emit_handle_potential_error(event, args[0] if args else None)
 
-        return handled
+        return result.subscribed
 
     def once(
         self: Self,
@@ -278,29 +376,14 @@ class EventEmitter:
                 it.
         """
 
-        def _wrapper(f: Callable) -> Callable:
-            def g(
-                *args: Any,
-                **kwargs: Any,
-            ) -> Any:
-                with self._lock:
-                    # Check that the event wasn't removed already right
-                    # before the lock
-                    if event in self._events and f in self._events[event]:
-                        self._remove_listener(event, f)
-                    else:
-                        return None
-                # f may return a coroutine, so we need to return that
-                # result here so that emit can schedule it
-                return f(*args, **kwargs)
-
-            self._add_event_handler(event, f, g)
+        def _register(f: Callable) -> Callable:
+            self._add_event_handler(event, f, f, once=True)
             return f
 
         if f is None:
-            return _wrapper
+            return _register
         else:
-            return _wrapper(f)
+            return _register(f)
 
     def _remove_listener(self: Self, event: str, f: Callable) -> None:
         """Naked unprotected removal."""

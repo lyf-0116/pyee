@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event, Thread
 from time import sleep
 from unittest.mock import Mock
 
@@ -124,3 +124,64 @@ def test_executor_preserves_supplied_executor(executor_type) -> None:
             executor.submit(called.set)
     finally:
         executor.shutdown(wait=True)
+
+
+def test_executor_awaits_coroutine_handlers() -> None:
+    """Coroutine handlers are driven to completion rather than abandoned."""
+    with ExecutorEventEmitter() as ee:
+        done = Event()
+
+        @ee.on("event")
+        async def coro_handler(value: int) -> None:
+            assert value == 42
+            done.set()
+
+        ee.emit("event", 42)
+
+        assert done.wait(timeout=5)
+
+
+def test_executor_coroutine_errors_are_emitted() -> None:
+    """Exceptions from awaited coroutines reach the `error` event."""
+    with ExecutorEventEmitter() as ee:
+        got_error = Event()
+
+        @ee.on("event")
+        async def boom() -> None:
+            raise PyeeTestError("coro failed")
+
+        @ee.on("error")
+        def on_error(exc: Exception) -> None:
+            assert isinstance(exc, PyeeTestError)
+            got_error.set()
+
+        ee.emit("event")
+
+        assert got_error.wait(timeout=5)
+
+
+def test_executor_once_runs_exactly_once_under_concurrency() -> None:
+    """Concurrent emits run an executor `once` handler exactly once."""
+    with ExecutorEventEmitter() as ee:
+        ran = Event()
+        barrier = Barrier(2)
+
+        @ee.once("event")
+        def once_handler() -> None:
+            if ran.is_set():
+                raise AssertionError("once handler ran twice")
+            ran.set()
+
+        def emit() -> None:
+            barrier.wait()
+            ee.emit("event")
+
+        threads = [Thread(target=emit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert ran.wait(timeout=5)
+        sleep(0.1)
+        assert ee.event_names() == set()

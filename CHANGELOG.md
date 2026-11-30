@@ -3,6 +3,14 @@
 ## xxxx.yy.zz Version x.y.z
 
 - 🤖 Honor supplied executors regardless of their truth value.
+- 🤖 Make `once` handler claims atomic so concurrent `emit` calls run the
+  handler exactly once instead of skipping it.
+- 🤖 Settle each handler independently, so one raising handler no longer
+  blocks later handlers; `EmitResult` separates "no subscribers" from
+  "handlers did not all finish".
+- 🤖 Route unhandled asyncio and executor errors through the event loop
+  instead of raising inside a done callback, and await coroutine handlers
+  submitted to `ExecutorEventEmitter`.
 
 ## 2026/11/14 Version 16.1.0
 

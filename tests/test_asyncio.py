@@ -367,3 +367,52 @@ async def test_error_does_not_check_exception_truthiness(
     assert len(received) == 1
     assert received[0] is error
     assert ee.complete
+
+
+@pytest.mark.asyncio
+async def test_unhandled_error_does_not_escape_done_callback() -> None:
+    """An error with no `error` listener is reported to the loop, not raised."""
+    loop = get_running_loop()
+    captured: list[dict] = []
+    original_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda running_loop, context: captured.append(context))
+    try:
+        ee = AsyncIOEventEmitter(loop=loop)
+
+        @ee.on("event")
+        async def raising_handler() -> None:
+            raise PyeeTestError("nobody is listening for this")
+
+        ee.emit("event")
+        await ee.wait_for_complete()
+    finally:
+        loop.set_exception_handler(original_handler)
+
+    assert ee.complete
+    assert len(captured) == 1
+    assert isinstance(captured[0]["exception"], PyeeTestError)
+
+
+@pytest.mark.asyncio
+async def test_sync_failure_does_not_block_later_handlers() -> None:
+    """A raising sync handler still lets later handlers settle."""
+    ee = AsyncIOEventEmitter(loop=get_running_loop())
+    ran_after: Future[bool] = Future(loop=get_running_loop())
+
+    @ee.on("event")
+    def boom() -> None:
+        raise PyeeTestError("first")
+
+    @ee.on("event")
+    def after() -> None:
+        ran_after.set_result(True)
+
+    @ee.on("error")
+    def on_error(exc: Exception) -> None:
+        assert isinstance(exc, PyeeTestError)
+
+    ee.emit("event")
+
+    assert await wait_for(ran_after, 0.1) is True
+    await ee.wait_for_complete()
+    assert ee.complete

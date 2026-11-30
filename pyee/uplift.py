@@ -3,7 +3,7 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any, Literal, cast
 
-from pyee.base import EventEmitter
+from pyee.base import EmitResult, EventEmitter
 
 EMIT_WRAPPERS: dict[EventEmitter, Callable[[], None]] = {}
 
@@ -30,22 +30,23 @@ def _wrap(
 
     @wraps(left_emit)
     def wrapped_emit(event: str, *args: Any, **kwargs: Any) -> bool:
-        left_handled: bool = left._call_handlers(event, args, kwargs)
+        left_result: EmitResult = left._call_handlers(event, args, kwargs)
 
         # Do it for the right side
         if proxy_new_listener or event != "new_listener":
-            right_handled = right._call_handlers(event, args, kwargs)
+            right_result = right._call_handlers(event, args, kwargs)
         else:
-            right_handled = False
+            right_result = EmitResult()
 
-        handled = left_handled or right_handled
+        handled = left_result.subscribed or right_result.subscribed
+        completed = left_result.completed and right_result.completed
 
         # Use the error handling on `error_handler` (should either be
         # `left` or `right`)
         if not handled:
             error_handler._emit_handle_potential_error(event, args[0] if args else None)
 
-        return handled
+        return handled and completed
 
     def _unwrap() -> None:
         warnings.warn(

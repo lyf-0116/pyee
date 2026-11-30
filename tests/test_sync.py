@@ -1,14 +1,20 @@
-from collections import OrderedDict
+import threading
+from collections.abc import Callable
 from pickle import dumps, loads
 from unittest.mock import Mock
 
 from pytest import raises
 
 from pyee import EventEmitter
+from pyee.base import Handler
 
 
 class PyeeTestException(Exception):
     pass
+
+
+def _registered(ee: EventEmitter, event: str) -> list[tuple[Callable, Callable]]:
+    return [(key, handler.f) for key, handler in ee._events[event].items()]
 
 
 def test_emit_sync():
@@ -116,18 +122,23 @@ def test_listener_removal():
 
     assert ee.event_names() == {"event"}
 
-    assert ee._events["event"] == OrderedDict(
-        [(first, first), (second, second), (third, third), (fourth, fourth)]
-    )
+    assert _registered(ee, "event") == [
+        (first, first),
+        (second, second),
+        (third, third),
+        (fourth, fourth),
+    ]
 
     ee.remove_listener("event", second)
 
-    assert ee._events["event"] == OrderedDict(
-        [(first, first), (third, third), (fourth, fourth)]
-    )
+    assert _registered(ee, "event") == [
+        (first, first),
+        (third, third),
+        (fourth, fourth),
+    ]
 
     ee.remove_listener("event", first)
-    assert ee._events["event"] == OrderedDict([(third, third), (fourth, fourth)])
+    assert _registered(ee, "event") == [(third, third), (fourth, fourth)]
 
     ee.remove_all_listeners("event")
     assert "event" not in ee._events
@@ -370,3 +381,103 @@ def test_if_serializable():
     ee_copy = loads(dumps(ee))
     assert ee._lock
     assert ee_copy._lock
+
+
+def test_once_runs_exactly_once_under_concurrent_emit():
+    """Two concurrent emits must run a `once` handler exactly once."""
+    ee = EventEmitter()
+    calls = []
+
+    @ee.once("first_login")
+    def audit_hook():
+        calls.append(1)
+
+    barrier = threading.Barrier(2)
+    results = []
+
+    def emit() -> None:
+        barrier.wait()
+        results.append(ee.emit("first_login"))
+
+    threads = [threading.Thread(target=emit) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert calls == [1]
+    assert ee.event_names() == set()
+    # At least one emission observed the subscriber; neither ran the hook twice.
+    assert any(results)
+
+
+def test_once_failure_is_not_silently_lost_or_duplicated():
+    """A raising `once` handler runs once, is removed, and still raises."""
+    ee = EventEmitter()
+    runs = []
+
+    @ee.once("event")
+    def flaky():
+        runs.append(1)
+        raise PyeeTestException("boom")
+
+    with raises(PyeeTestException):
+        ee.emit("event")
+
+    assert runs == [1]
+    assert ee.event_names() == set()
+
+
+def test_a_raising_handler_does_not_block_later_handlers():
+    """One failure must not prevent later handlers from running."""
+    ee = EventEmitter()
+    after = Mock()
+
+    @ee.on("event")
+    def boom():
+        raise PyeeTestException("first")
+
+    ee.on("event", after)
+
+    with raises(PyeeTestException):
+        ee.emit("event")
+
+    after.assert_called_once()
+
+
+def test_emit_result_distinguishes_subscribed_from_completed():
+    """`EmitResult` separates "no listeners" from "did not finish"."""
+    from pyee.base import EmitResult
+
+    ee = EventEmitter()
+
+    result = ee._call_handlers("nope", (), {})
+    assert bool(result) is False
+    assert result.subscribed is False
+    assert result.completed is True
+
+    ee.on("data", lambda: None)
+    result = ee._call_handlers("data", (), {})
+    assert bool(result) is True
+    assert result.subscribed is True
+    assert result.completed is True
+
+    claimed_result = EmitResult(subscribed=True, completed=False)
+    assert bool(claimed_result) is True
+    assert claimed_result.completed is False
+
+
+def test_handler_state_machine_claims_atomically():
+    """Only the first `PENDING -> RUNNING` transition wins the claim."""
+    from pyee.base import HandlerState
+
+    handler = Handler(lambda: None, once=True)
+
+    assert handler.state is HandlerState.PENDING
+    assert handler.claim() is True
+    assert handler.state is HandlerState.RUNNING
+    assert handler.claim() is False
+
+    handler.complete()
+    assert handler.state is HandlerState.DONE
+    assert handler.claim() is False
