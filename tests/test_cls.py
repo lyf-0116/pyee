@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from pyee import EventEmitter
-from pyee.cls import evented, on
+from pyee.cls import evented, on, remove_listener
 
 
 @evented
@@ -173,6 +173,165 @@ def test_evented_inherited_handlers_and_custom_emitter():
     child = Child()
     assert child.event_emitter.emit("event")
     assert child.calls == ["parent", "child"]
+
+
+def test_evented_collects_handlers_declared_on_mixin():
+    class AuditMixin:
+        calls: list[str]
+
+        @on("delete")
+        def audit(self):
+            self.calls.append("audit")
+
+    @evented
+    class Service(AuditMixin):
+        def __init__(self):
+            self.event_emitter = EventEmitter()
+            self.calls = []
+
+        def delete(self):
+            return self.event_emitter.emit("delete")
+
+    service = Service()
+    assert service.delete() is True
+    assert service.calls == ["audit"]
+
+
+def test_evented_mixin_handler_runs_before_subclass_handler():
+    class AuditMixin:
+        calls: list[str]
+
+        @on("event")
+        def audit(self):
+            self.calls.append("mixin")
+
+    @evented
+    class Service(AuditMixin):
+        def __init__(self):
+            self.event_emitter = EventEmitter()
+            self.calls = []
+
+        @on("event")
+        def local(self):
+            self.calls.append("local")
+
+    service = Service()
+    assert service.event_emitter.emit("event")
+    assert service.calls == ["mixin", "local"]
+
+
+def test_evented_alias_in_unrelated_class_cannot_steal_handler():
+    class Source:
+        event_emitter: EventEmitter
+
+        def __init__(self):
+            self.calls = []
+
+        @on("event")
+        def handler(self):
+            self.calls.append("source")
+
+    @evented
+    class Owner(Source):
+        pass
+
+    @evented
+    class Thief:
+        event_emitter: EventEmitter
+        stolen = Source.__dict__["handler"]
+
+        def __init__(self):
+            self.calls = []
+
+    owner = Owner()
+    assert owner.event_emitter.emit("event")
+    assert owner.calls == ["source"]
+
+    thief = Thief()
+    assert not thief.event_emitter.emit("event")
+    assert thief.calls == []
+
+
+def test_evented_registration_is_idempotent_across_init_chain():
+    @evented
+    class Parent:
+        def __init__(self):
+            self.event_emitter = EventEmitter()
+            self.calls = []
+
+        @on("event")
+        def parent(self):
+            self.calls.append("parent")
+
+    @evented
+    class Child(Parent):
+        def __init__(self):
+            super().__init__()
+
+        @on("event")
+        def child(self):
+            self.calls.append("child")
+
+    child = Child()
+    assert len(child.event_emitter.listeners("event")) == 2
+    assert child.event_emitter.emit("event")
+    assert child.calls == ["parent", "child"]
+
+
+def test_evented_instances_sharing_an_emitter_each_keep_their_listener():
+    shared = EventEmitter()
+
+    @evented
+    class Service:
+        def __init__(self, name):
+            self.name = name
+            self.event_emitter = shared
+
+        @on("event")
+        def handler(self):
+            shared_calls.append(self.name)
+
+    shared_calls: list[str] = []
+    Service("first")
+    Service("second")
+
+    assert len(shared.listeners("event")) == 2
+    assert shared.emit("event")
+    assert shared_calls == ["first", "second"]
+
+    shared.remove_all_listeners()
+
+
+def test_evented_remove_listener_uses_the_registration_key():
+    @evented
+    class Parent:
+        def __init__(self):
+            self.event_emitter = EventEmitter()
+            self.calls = []
+
+        @on("event")
+        def parent(self):
+            self.calls.append("parent")
+
+    @evented
+    class Child(Parent):
+        def __init__(self):
+            super().__init__()
+
+        @on("event")
+        def child(self):
+            self.calls.append("child")
+
+    child = Child()
+    assert remove_listener(child, "event", Parent.parent) is not None
+    assert len(child.event_emitter.listeners("event")) == 1
+
+    assert child.event_emitter.emit("event")
+    assert child.calls == ["child"]
+
+    # Removing an unknown or already-removed handler is a no-op.
+    assert remove_listener(child, "event", Parent.parent) is None
+    assert remove_listener(child, "missing", Child.child) is None
 
 
 @pytest.mark.parametrize("descriptor", [staticmethod, classmethod])

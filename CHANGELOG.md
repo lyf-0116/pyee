@@ -3,6 +3,10 @@
 ## xxxx.yy.zz Version x.y.z
 
 - 🤖 Honor supplied executors regardless of their truth value.
+- 🤖 `pyee.cls` `evented` collects `on` handlers across the full `__mro__`,
+  including mixins, registers them idempotently along inherited `__init__`
+  chains, and adds `pyee.cls.remove_listener` to remove such a handler using
+  the same registration key.
 
 ## 2026/11/14 Version 16.1.0
 
